@@ -107,6 +107,86 @@ the project root".
 A tool can self-test its declaration in its own tests with
 `manifest().conformance()`.
 
+## Model-facing contract
+
+Every request carries two generated payloads beside the conversation: the
+`tools` array and the system prompt (`messages[0]`). Neither is hand-written for
+the wire. Both are generated from declarations the registry validates, so a
+manifest or policy change reaches the model on the next turn.
+
+### What is sent
+
+The `tools` array is `ToolRegistry::specs()`: one `{"type": "function", ...}`
+entry per **offered** tool, in name order. Each entry is generated from the
+manifest - `name`, `description`, and the schema built from the action table,
+with the table's argument hints written into the `action` description. A tool
+that is registered but unavailable is omitted (see
+[Availability](#availability)).
+
+The system prompt is assembled in this order:
+
+| Block | Source |
+| --- | --- |
+| Voice, tool-use, browser, delegation, and memory instructions | static text in `prompts.rs` |
+| Approval and confirmation guidance | `tools::safety::approval_guidance()`, one row per policy entry |
+| Linux desktop guidance | static text in `prompts.rs` |
+| Window navigation advice | `desktop::Session::capabilities()`, generated per session |
+| Blind-spot guidance | static text in `prompts.rs` |
+| "Available tools" guide | each offered manifest's `summary`, in name order, plus the `help` pointer |
+| User profile and service style | `HYUSK_USER_*` variables, or the defaults |
+| Response protocol | static JSON envelope |
+| System context | date/time, OS, distribution, kernel, and host (`system_info`) |
+| Standing preferences | `memory::preferences_for_prompt()` |
+| Remembered context | `memory::context_for(query, 12)` |
+| Approval status and vision note | runtime state for this turn |
+| Desktop observation and capability line | `window::desktop_context()` and `capabilities::line()` |
+
+The approval, vision, and desktop blocks are appended per turn; the rest is
+rebuilt for each turn from the current declarations, the clock, and the
+retrieved memories. The tool specs are rebuilt per turn too
+(`Agent::handle` calls `build_tool_specs`), so an MCP server removed from the
+configuration stops being offered without a restart; adding one still needs a
+restart.
+
+### Measured baseline
+
+Measured on the default Linux build on 2026-12-01: 13 registered core tools,
+12 offered because the browser's CDP probe failed, 82 actions declared across
+the 13 (73 across the offered 12).
+
+| Measure | Value |
+| --- | --- |
+| Spec payload, all 13 tools | 19,736 B (about 4.9k tokens at 4 bytes/token) |
+| Spec payload, offered 12 | 18,318 B |
+| Budget (`SPEC_PAYLOAD_BUDGET_BYTES`) | 20,480 B (20 KiB) |
+| Headroom, full set | 744 B |
+| Largest single spec | `computer`, 4,674 B |
+| System prompt | 17,170 B (about 4.3k tokens), including 1,142 B of tool guide |
+
+The prompt figure includes the machine-dependent system context (date, host,
+distribution) and profile, so it varies between machines and days. The spec
+figures are deterministic from the manifests. Both are paid on every request:
+the tools array is resent on every model round, and the prompt is rebuilt every
+turn. `HYUSK_MEMORY_PROMPT_TOKENS` bounds only the remembered-context block.
+
+To re-measure, sum `serde_json::to_string(spec).len()` over
+`ToolRegistry::specs()` (or over every manifest for the full set), and take the
+length of the `Message::system` text for the prompt. The budget test is
+`the_spec_payload_stays_within_its_budget`; it fails with the largest
+contributor named. The budget is a ceiling, not a target: a tool that pushes
+the total close to it is a review problem even while the test is green.
+
+### Cost rules
+
+- A `summary` is paid in the prompt guide on every turn, and a `description` in
+  the spec on every round. Keep both short and non-repeating.
+- Action argument hints are generated from the action table. Do not repeat them
+  in prose; the guide states the `help` pointer once for the same reason.
+- A new tool must keep the budget test green and the conformance walk passing.
+  Re-run both after adding an action, a property, or a description.
+- The prompt is rebuilt per turn, so a new static block is also paid per turn;
+  the per-turn blocks are the only ones that need freshness.
+
 ## Computer
 
 `ComputerTool` controls the local desktop without going through a shell. It is
@@ -1075,12 +1155,25 @@ children.
 
 ## Adding a tool
 
-1. Add a module under `src/tools/`.
-2. Implement `Tool`: a manifest with a precise schema, and `execute`.
-3. Export the module from `src/tools/mod.rs`.
-4. Register an instance in `main.rs` and add a row to the policy table in
-   `src/tools/safety.rs`; startup fails (and the coverage test fails) without
-   one.
+A tool is four declarations, and their wire cost is paid on every request. Add
+them together:
+
+1. **Manifest and implementation.** Add a module under `src/tools/`, implement
+   `Tool` with `manifest()` and `execute`, export the module from
+   `src/tools/mod.rs`, and register an instance in `main.rs`. The manifest is
+   the model-facing declaration: description, summary, schema, action table,
+   risk classes, capabilities, and source.
+2. **Policy row.** Add the tool and its action shapes to the table in
+   `src/tools/safety.rs` (human-only per `AGENTS.md`). Startup and the coverage
+   test fail without it, and `conformance()` also requires input paths when the
+   manifest declares the `input` capability.
+3. **Docs row.** Add a section to this file describing the actions and their
+   safety behaviour. The prompt's tool guide is generated from the manifest
+   summary, so do not write a second guide by hand.
+4. **Tests.** The registry walk checks every registered manifest's
+   `conformance()`; add a tool-specific test for the behaviour, keep
+   `the_spec_payload_stays_within_its_budget` green, and add the action's table
+   row plus its policy row when it grows a new action.
 
 A minimal implementation looks like this:
 
@@ -1106,7 +1199,8 @@ fn ping_schema() -> Value {
         "properties": {
             "message": { "type": "string" }
         },
-        "required": ["message"]
+        "required": ["message"],
+        "additionalProperties": false
     })
 }
 
@@ -1143,10 +1237,19 @@ A tool that
 types text or presses keys
 declares `Capability::Input` in its manifest and its actions in the policy
 row's `input_paths`; `conformance()` fails if only one of the two is present.
-Restart the binary so the new spec is sent to the model. A tool that arrives
-from an external server skips this: it is configured in
-`HYUSK_EXTERNAL_SERVERS`, registers under `ext.<server>.<tool>`, and is covered
-by the namespace row rather than a per-tool entry.
+
+The wire cost is the same declaration seen from the other side: the description
+and schema travel with every model round, and the summary with every turn's
+prompt guide, both against the budget in
+[Model-facing contract](#model-facing-contract). A large tool should be measured
+against the headroom before the PR, not just checked against the ceiling.
+
+Restart the binary so the new spec is sent to the model. The specs are rebuilt
+per turn, so a server removed from the MCP configuration disappears without a
+restart; adding one is still a restart. A tool that arrives from an external
+server skips this: it is configured in `HYUSK_EXTERNAL_SERVERS`, registers under
+`ext.<server>.<tool>`, and is covered by the namespace row rather than a
+per-tool entry.
 
 ## Security model
 
