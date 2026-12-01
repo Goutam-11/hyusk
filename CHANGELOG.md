@@ -4,6 +4,12 @@
 
 ### Added
 
+- `docs/tools.md` documents the model-facing contract (#11): what the model
+  receives (the generated `tools` array and the system prompt), the order and
+  source of every prompt block, the per-turn spec rebuild and availability
+  filter, the measured baseline (13 registered tools, 82 actions, 19,736 B of
+  schema against the 20 KiB budget, a 17,170 B prompt), and the four
+  declaration points for a new tool with their wire cost.
 - The indicator runtime files now have a documented, versioned contract (#24).
   `docs/integration.md` documents `hyusk-status.json` (schema 1, read-only, one
   atomic writer) and `hyusk-control.json` (schema 1, single-use revision,
